@@ -20,15 +20,7 @@ import javax.swing.Scrollable;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.filechooser.FileNameExtensionFilter;
-import java.awt.BasicStroke;
-import java.awt.BorderLayout;
-import java.awt.Color;
-import java.awt.Dimension;
-import java.awt.Graphics;
-import java.awt.Graphics2D;
-import java.awt.GridLayout;
-import java.awt.Point;
-import java.awt.Rectangle;
+import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.geom.Path2D;
@@ -43,11 +35,28 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutionException;
+import istu.quartz.model.GrainConvexHull;
+import javax.swing.JSlider;
+import java.util.Map;
 
 final class GrainEditorPanel extends JPanel {
 
     private final JButton merge = new JButton("Объединить");
     private final JToggleButton split = new JToggleButton("Разделить линией");
+
+    // новые кнопки и поля
+    private final JToggleButton convexHull = new JToggleButton("Выпуклая оболочка");
+    private boolean hullMode;
+    private int hullLabel;
+    private List<Point> hullPoints = new ArrayList<>();
+    private final JSlider bayThreshold = new JSlider(10, 30, 10);
+    private final JLabel bayThresholdLabel = new JLabel("Мин. площадь залива: 10 px²");
+    private boolean[] bayMask;
+    private final JLabel hullStatsLabel = new JLabel(" ");
+    private Map<Integer, List<Integer>> allBays;
+    private boolean computingBays;
+    private int baysVersion;
+
     private final JButton save = new JButton("Сохранить CSV…");
     private final JButton saveAnnotations = new JButton("Сохранить разметку…");
     private final JTextArea instruction = new JTextArea(3, 20);
@@ -92,10 +101,23 @@ final class GrainEditorPanel extends JPanel {
         tools.setBorder(BorderFactory.createTitledBorder("Редактирование"));
         tools.add(merge);
         tools.add(split);
+
+        // добавление новых кнопок и полей
+        tools.add(convexHull);
+        tools.add(bayThresholdLabel);
+        tools.add(bayThreshold);
+
         JPanel exportTools = new JPanel(new GridLayout(0, 1, 0, 6));
         exportTools.setBorder(BorderFactory.createTitledBorder("Сохранение"));
         exportTools.add(save);
         exportTools.add(saveAnnotations);
+
+        //.
+        JPanel hullStats = new JPanel(new BorderLayout());
+        hullStats.setBorder(BorderFactory.createTitledBorder("Статистика заливов"));
+        hullStats.add(hullStatsLabel, BorderLayout.CENTER);
+        hullStatsLabel.setVerticalAlignment(JLabel.TOP);
+
         instruction.setEditable(false);
         instruction.setFocusable(false);
         instruction.setLineWrap(true);
@@ -113,7 +135,13 @@ final class GrainEditorPanel extends JPanel {
         measurements.add(values, BorderLayout.CENTER);
         sidebar.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
         sidebar.add(tools, BorderLayout.PAGE_START);
-        sidebar.add(measurements, BorderLayout.CENTER);
+//        sidebar.add(measurements, BorderLayout.CENTER);
+        //.
+        JPanel middle = new JPanel(new BorderLayout(0, 12));
+        middle.add(measurements, BorderLayout.CENTER);
+        middle.add(hullStats, BorderLayout.PAGE_END);
+        sidebar.add(middle, BorderLayout.CENTER);
+
         sidebar.add(exportTools, BorderLayout.PAGE_END);
         sidebarScroll.setPreferredSize(new Dimension(290, 400));
         sidebarScroll.setMinimumSize(new Dimension(230, 100));
@@ -131,6 +159,33 @@ final class GrainEditorPanel extends JPanel {
             stroke.clear();
             updateSelection();
         });
+
+        // обработчик новой кнопки
+        convexHull.addActionListener(event -> {
+            hullMode = convexHull.isSelected();
+
+            firstLabel = 0;
+            secondLabel = 0;
+            hullLabel = 0;
+            hullPoints.clear();
+            stroke.clear();
+
+            if (hullMode) {
+                split.setSelected(false);
+            }
+
+            updateSelection();
+            ensureAllBays();
+        });
+
+        bayThreshold.addChangeListener(event -> {
+            updateHullStats();
+            bayThresholdLabel.setText("Мин. площадь залива: " + bayThreshold.getValue() + " px²");
+            if (hullMode && hullLabel != 0) {
+                showHullInfo();
+            }
+        });
+
         MouseAdapter mouse = new MouseAdapter() {
             @Override
             public void mousePressed(MouseEvent event) {
@@ -141,6 +196,34 @@ final class GrainEditorPanel extends JPanel {
                 if (point == null) {
                     return;
                 }
+//                if (split.isSelected() && firstLabel != 0) {
+//                    stroke.clear();
+//                    stroke.add(point);
+//                } else {
+//                    select(labels.labelAt(point.x, point.y));
+//                }
+                // чтобы щелчок в режиме оболочки не попадал в обычную логику выбора зерен для объединения
+                if (hullMode) {
+                    int label = labels.labelAt(point.x, point.y);
+
+                    if (label != 0) {
+                        hullLabel = label;
+                        hullPoints = GrainConvexHull.build(labels, hullLabel);
+                        preview.repaint();
+                        showHullInfo();
+                    }
+                    return;
+//                    if (label != 0) {
+//                        hullLabel = label;
+//                        hullPoints = GrainConvexHull.build(labels, hullLabel);
+//                        preview.repaint();
+//
+//                        int bays = GrainConvexHull.bayAreas(labels, hullLabel, hullPoints).size();
+//                        instruction.setText("Выпуклая оболочка зерна №" + hullLabel
+//                                + ". Заливов: " + bays);
+//                    }
+                }
+
                 if (split.isSelected() && firstLabel != 0) {
                     stroke.clear();
                     stroke.add(point);
@@ -171,6 +254,10 @@ final class GrainEditorPanel extends JPanel {
                 stroke.clear();
                 if (newLabel > 0) {
                     dirty = true;
+
+                    //.
+                    invalidateBays();
+
                     secondLabel = newLabel;
                     split.setSelected(false);
                     updateSelection();
@@ -191,6 +278,14 @@ final class GrainEditorPanel extends JPanel {
         dirty = false;
         firstLabel = 0;
         secondLabel = 0;
+
+        // сброс режима оболочки при загрузке новой карты зерен
+        hullMode = false;
+        hullLabel = 0;
+        hullPoints.clear();
+        convexHull.setSelected(false);
+        invalidateBays();
+
         stroke.clear();
         split.setSelected(false);
         preview.setImage(source);
@@ -232,6 +327,10 @@ final class GrainEditorPanel extends JPanel {
             return;
         }
         dirty = true;
+
+        // .
+        invalidateBays();
+
         secondLabel = 0;
         updateSelection();
         instruction.setText("Зёрна объединены.");
@@ -261,8 +360,21 @@ final class GrainEditorPanel extends JPanel {
 
     void setBusy(boolean busy) {
         this.busy = busy;
-        split.setEnabled(!busy && editingEnabled && labels != null);
-        merge.setEnabled(!busy && editingEnabled && labels != null && !split.isSelected() && secondLabel != 0);
+//        split.setEnabled(!busy && editingEnabled && labels != null);
+//        merge.setEnabled(!busy && editingEnabled && labels != null && !split.isSelected() && secondLabel != 0);
+
+        // отключение объединения и разделения в режиме оболочки
+        split.setEnabled(!busy && editingEnabled && labels != null && !hullMode);
+
+        merge.setEnabled(!busy && editingEnabled && labels != null
+                && !hullMode && !split.isSelected() && secondLabel != 0);
+
+        convexHull.setEnabled(!busy && editingEnabled && labels != null);
+
+        // новое
+        bayThreshold.setEnabled(!busy && editingEnabled && labels != null && hullMode);
+        bayThresholdLabel.setEnabled(bayThreshold.isEnabled());
+
         save.setEnabled(!busy && labels != null && !exporting);
         saveAnnotations.setEnabled(!busy && labels != null);
         if (busy) {
@@ -282,6 +394,102 @@ final class GrainEditorPanel extends JPanel {
         setBusy(busy);
     }
 
+    private void invalidateBays() {
+        allBays = null;
+        baysVersion++;
+        updateHullStats();
+    }
+
+    private void ensureAllBays() {
+        if (!hullMode || labels == null || allBays != null || computingBays) {
+            updateHullStats();
+            return;
+        }
+        GrainLabelMap source = labels;
+        int version = baysVersion;
+        computingBays = true;
+        updateHullStats();
+        new SwingWorker<Map<Integer, List<Integer>>, Void>() {
+            @Override
+            protected Map<Integer, List<Integer>> doInBackground() {
+                return GrainConvexHull.allBayAreas(source);
+            }
+
+            @Override
+            protected void done() {
+                computingBays = false;
+                try {
+                    Map<Integer, List<Integer>> result = get();
+                    if (version == baysVersion && labels == source) {
+                        allBays = result;
+                    }
+                } catch (Exception error) {
+                    allBays = null;
+                }
+                if (allBays == null && hullMode && labels != null && version != baysVersion) {
+                    ensureAllBays(); // данные изменились во время расчёта
+                    return;
+                }
+                updateHullStats();
+            }
+        }.execute();
+    }
+
+    //.
+    private void updateHullStats() {
+        if (!hullMode || labels == null) {
+            hullStatsLabel.setText(" ");
+            return;
+        }
+        if (allBays == null) {
+            hullStatsLabel.setText("Подсчет заливов…");
+            return;
+        }
+        int minArea = bayThreshold.getValue();
+        int grains = allBays.size();
+        long totalBays = 0;
+        int withBays = 0;
+        for (List<Integer> areas : allBays.values()) {
+            int count = 0;
+            for (int area : areas) {
+                if (area >= minArea) {
+                    count++;
+                }
+            }
+            totalBays += count;
+            if (count > 0) {
+                withBays++;
+            }
+        }
+        if (grains == 0) {
+            hullStatsLabel.setText(" ");
+            return;
+        }
+        hullStatsLabel.setText("<html>Все зерна (" + grains + ")"
+                + "<br>Среднее число заливов: " + shapeFormat.format((double) totalBays / grains)
+                + "<br>Зрен с заливами: " + shapeFormat.format(100.0 * withBays / grains) + " %</html>");
+    }
+
+    private void showHullInfo() {
+        int minArea = bayThreshold.getValue();
+        List<Integer> areas = GrainConvexHull.bayAreas(labels, hullLabel, hullPoints, minArea);
+        bayMask = GrainConvexHull.bayMask(labels, hullLabel, hullPoints, minArea);
+
+        double hullPerimeter = GrainConvexHull.perimeter(hullPoints);
+        double grainPerimeter = labels.measure(hullLabel).perimeterPx;
+        String ratio = hullPerimeter > 0 ? shapeFormat.format(grainPerimeter / hullPerimeter) : "н/д";
+
+        StringBuilder text = new StringBuilder("Выпуклая оболочка зерна №" + hullLabel
+                + ". Заливов: " + areas.size()
+                + "\nПериметр зерна / оболочки: " + ratio);
+        for (int i = 0; i < areas.size(); i++) {
+            text.append("\nЗалив ").append(i + 1).append(": ")
+                    .append(areaFormat.format(areas.get(i))).append(" px²");
+        }
+        instruction.setText(text.toString());
+        preview.repaint();
+    }
+
     private String formatMeasurement(int label) {
         if (label == 0) {
             return " ";
@@ -289,9 +497,9 @@ final class GrainEditorPanel extends JPanel {
         GrainMeasurement grain = labels.measure(label);
         return "<html><b>Зерно №" + label + "</b><br>Площадь: " + areaFormat.format(grain.areaPx2) + " px²"
                 + (scale == null ? "" : "<br>Площадь: " + physical(grain.areaPx2 * scale.pixelSize * scale.pixelSize) + " " + html(scale.unit) + "²"
-                    + "<br>Периметр: " + physical(grain.perimeterPx * scale.pixelSize) + " " + html(scale.unit)
-                    + "<br>Диаметр: " + physical(grain.equivalentDiameterPx * scale.pixelSize) + " " + html(scale.unit)
-                    + "<br>Оси: " + physical(grain.majorAxisPx * scale.pixelSize) + " × " + physical(grain.minorAxisPx * scale.pixelSize) + " " + html(scale.unit))
+                + "<br>Периметр: " + physical(grain.perimeterPx * scale.pixelSize) + " " + html(scale.unit)
+                + "<br>Диаметр: " + physical(grain.equivalentDiameterPx * scale.pixelSize) + " " + html(scale.unit)
+                + "<br>Оси: " + physical(grain.majorAxisPx * scale.pixelSize) + " × " + physical(grain.minorAxisPx * scale.pixelSize) + " " + html(scale.unit))
                 + "<br>Вытянутость: " + formatShape(grain.aspectRatio)
                 + "<br>Круглость: " + formatShape(grain.circularity) + "</html>";
     }
@@ -401,6 +609,7 @@ final class GrainEditorPanel extends JPanel {
         int width = overlay.getWidth();
         int height = overlay.getHeight();
         int[] pixels = ((DataBufferInt) overlay.getRaster().getDataBuffer()).getData();
+
         for (int y = 0; y < height; y++) {
             for (int x = 0; x < width; x++) {
                 int label = labels.labelAt(x, y);
@@ -428,6 +637,116 @@ final class GrainEditorPanel extends JPanel {
         @Override
         protected void paintComponent(Graphics graphics) {
             super.paintComponent(graphics);
+
+            // отрисовка оболочки поверх изображения
+            if (hullMode && hullPoints.size() >= 2 && getImage() != null) {
+                Rectangle hullBounds = imageBounds();
+
+                if (!hullBounds.isEmpty()) {
+                    double scaleX = (double) hullBounds.width / getImage().getWidth();
+                    double scaleY = (double) hullBounds.height / getImage().getHeight();
+
+                    Path2D hullPath = new Path2D.Double();
+
+                    Point first = hullPoints.get(0);
+                    hullPath.moveTo(
+                            hullBounds.x + (first.x + 0.5) * scaleX,
+                            hullBounds.y + (first.y + 0.5) * scaleY
+                    );
+
+                    for (int i = 1; i < hullPoints.size(); i++) {
+                        Point point = hullPoints.get(i);
+
+                        hullPath.lineTo(
+                                hullBounds.x + (point.x + 0.5) * scaleX,
+                                hullBounds.y + (point.y + 0.5) * scaleY
+                        );
+                    }
+
+                    hullPath.closePath();
+
+                    // подсветка зиливов
+                    Graphics2D canvas = (Graphics2D) graphics.create();
+
+                    try {
+                        canvas.setColor(new Color(120, 190, 255, 55));
+
+                        int minX = getImage().getWidth();
+                        int minY = getImage().getHeight();
+                        int maxX = 0;
+                        int maxY = 0;
+
+                        for (Point p : hullPoints) {
+                            minX = Math.min(minX, p.x);
+                            minY = Math.min(minY, p.y);
+                            maxX = Math.max(maxX, p.x);
+                            maxY = Math.max(maxY, p.y);
+                        }
+
+                        minX = Math.max(0, minX);
+                        minY = Math.max(0, minY);
+                        maxX = Math.min(getImage().getWidth() - 1, maxX);
+                        maxY = Math.min(getImage().getHeight() - 1, maxY);
+
+                        for (int y = minY; y <= maxY; y++) {
+                            for (int x = minX; x <= maxX; x++) {
+
+                                if (bayMask == null || !bayMask[y * labels.getWidth() + x]) {
+                                    continue;
+                                }
+
+                                double pixelX = hullBounds.x + x * scaleX;
+                                double pixelY = hullBounds.y + y * scaleY;
+
+                                canvas.fill(new java.awt.geom.Rectangle2D.Double(
+                                        pixelX,
+                                        pixelY,
+                                        scaleX + 0.5,
+                                        scaleY + 0.5
+                                ));
+                            }
+                        }
+
+                        // снежинки
+                        canvas.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        canvas.setColor(Color.WHITE);
+                        canvas.setStroke(new BasicStroke(1.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        double flake = Math.max(2.5, Math.min(5.0, scaleX * 1.5));
+                        int step = Math.max(3, (int) Math.ceil(20.0 / Math.max(scaleX, 0.01)));
+                        for (int y = minY; y <= maxY; y++) {
+                            for (int x = minX; x <= maxX; x++) {
+                                if (y % step != 0 || (x + (y / step % 2) * (step / 2)) % step != 0) {
+                                    continue;
+                                }
+                                if (bayMask == null || !bayMask[y * labels.getWidth() + x]) {
+                                    continue;
+                                }
+                                double sx = hullBounds.x + (x + 0.5) * scaleX;
+                                double sy = hullBounds.y + (y + 0.5) * scaleY;
+                                for (int k = 0; k < 3; k++) {
+                                    double angle = k * Math.PI / 3;
+                                    double dx = flake * Math.cos(angle);
+                                    double dy = flake * Math.sin(angle);
+                                    canvas.draw(new java.awt.geom.Line2D.Double(sx - dx, sy - dy, sx + dx, sy + dy));
+                                }
+                            }
+                        }
+
+                        canvas.setColor(Color.MAGENTA);
+                        canvas.setStroke(new BasicStroke(
+                                2.0f,
+                                BasicStroke.CAP_ROUND,
+                                BasicStroke.JOIN_ROUND
+                        ));
+
+                        canvas.draw(hullPath);
+
+                    } finally {
+                        canvas.dispose();
+                    }
+                }
+            }
+
             Rectangle bounds = imageBounds();
             if (stroke.size() < 2 || bounds.isEmpty()) {
                 return;
